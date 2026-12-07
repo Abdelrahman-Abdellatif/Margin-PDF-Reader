@@ -1,12 +1,13 @@
 """Main window: toolbar, tabs, search, status bar, focus mode, study timer."""
 import os
+import threading
 import time
 
 from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QFrame, QHBoxLayout,
                              QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-                             QPushButton, QSpinBox, QSplitter, QStackedWidget, QTabWidget,
+                             QProgressBar, QPushButton, QSpinBox, QSplitter, QStackedWidget, QTabWidget,
                              QToolButton, QVBoxLayout, QWidget)
 
 from . import storage
@@ -27,6 +28,67 @@ TOOLS = [
 ]
 FILTER = "Documents (*.pdf *.PDF *.epub *.xps *.oxps *.cbz *.fb2 *.mobi);;PDF files (*.pdf *.PDF);;All files (*)"
 FOCUS_MIN, BREAK_MIN = 25, 5
+
+
+_DISK = threading.Lock()  # pre-read one file at a time: parallel reads make a disk seek back and forth
+
+
+class LoadingTab(QWidget):
+    """Placeholder tab shown while a file is read from disk in the background.
+
+    MuPDF's open() holds Python's global lock, so it can't run in a thread without freezing the
+    window. Plain file reads do release it, and once the file is in the OS cache open() is instant.
+    A cold 130 MB book took 25 s to open directly and 2 s this way."""
+
+    def __init__(self, path, page=None):
+        super().__init__()
+        self.path, self.page = path, page
+        self.size = max(1, os.path.getsize(path))
+        self.read = 0
+        self.done = self.cancelled = False
+        self.error = None
+        lay = QVBoxLayout(self)
+        lay.addStretch(1)
+        title = QLabel(f"Opening {os.path.basename(path)}…")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setWordWrap(True)
+        title.setStyleSheet("font-size: 13pt; font-weight: 600;")
+        lay.addWidget(title)
+        self.info = QLabel(f"Reading {max(1, round(self.size / 1048576))} MB from disk")
+        self.info.setObjectName("muted")
+        self.info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.info)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.bar.setMaximumWidth(320)
+        self.bar.setFixedHeight(6)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(self.bar)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addStretch(2)
+        threading.Thread(target=self._warm, daemon=True).start()
+
+    def _warm(self):
+        try:
+            with _DISK, open(self.path, "rb", buffering=0) as f:
+                try:
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_SEQUENTIAL)
+                except (AttributeError, OSError):
+                    pass
+                while not self.cancelled:
+                    chunk = f.read(4 << 20)
+                    if not chunk:
+                        break
+                    self.read += len(chunk)
+        except OSError as e:
+            self.error = e
+        self.done = True
+
+    def update_progress(self):
+        self.bar.setValue(min(100, int(100 * self.read / self.size)))
 
 
 class MainWindow(QMainWindow):
@@ -59,6 +121,7 @@ class MainWindow(QMainWindow):
         self._tick = QTimer(self, interval=1000, timeout=self._on_tick)
         self._tick.start()
         self._save_timer = QTimer(self, singleShot=True, interval=1200, timeout=self.autosave)
+        self._loading_timer = QTimer(self, interval=60, timeout=self._poll_loading)
         self._state_timer = QTimer(self, singleShot=True, interval=1500, timeout=self.save_state)
 
     # ================================================================== UI
@@ -374,10 +437,15 @@ class MainWindow(QMainWindow):
 
     # ================================================================== docs & tabs
     def views(self):
-        return [self.tabs.widget(i) for i in range(self.tabs.count())]
+        """Open documents (tabs that are still loading are left out)."""
+        return [w for w in (self.tabs.widget(i) for i in range(self.tabs.count())) if isinstance(w, DocumentView)]
+
+    def loading_tabs(self):
+        return [w for w in (self.tabs.widget(i) for i in range(self.tabs.count())) if isinstance(w, LoadingTab)]
 
     def view(self):
-        return self.tabs.currentWidget() if self.tabs.count() else None
+        w = self.tabs.currentWidget() if self.tabs.count() else None
+        return w if isinstance(w, DocumentView) else None
 
     def open_dialog(self):
         start = os.path.dirname(self.state.recent()[0]) if self.state.recent() else os.path.expanduser("~")
@@ -388,17 +456,50 @@ class MainWindow(QMainWindow):
     def open_path(self, path, page=None):
         """Open a document in a new tab (or switch to it). `page` is 1-based."""
         path = os.path.abspath(path)
-        for k, v in enumerate(self.views()):
+        for v in self.views():
             if v.doc.path == path:
-                self.tabs.setCurrentIndex(k)
+                self.tabs.setCurrentWidget(v)
                 if page:
                     QTimer.singleShot(40, lambda v=v: v.goto_page(page - 1))
                 return v
+        for lt in self.loading_tabs():
+            if lt.path == path:
+                self.tabs.setCurrentWidget(lt)
+                lt.page = page or lt.page
+                return None
         if not os.path.exists(path):
             self.toast("File not found")
-            return
+            return None
         if self.confirm_unsaved(self.views(), opening=True) is False:
-            return
+            return None
+        lt = LoadingTab(path, page)
+        k = self.tabs.addTab(lt, "Opening… " + os.path.basename(path))
+        self.tabs.setTabToolTip(k, path)
+        self.tabs.setCurrentIndex(k)
+        self.stack.setCurrentIndex(1)
+        self._loading_timer.start()
+        return None
+
+    def _poll_loading(self):
+        busy = False
+        for lt in self.loading_tabs():
+            lt.update_progress()
+            if not lt.done:
+                busy = True
+                continue
+            idx = self.tabs.indexOf(lt)
+            current = self.tabs.currentIndex() == idx
+            self.tabs.removeTab(idx)
+            lt.deleteLater()
+            if lt.error is not None:
+                self.toast(f"Couldn't read {os.path.basename(lt.path)}: {lt.error}", 5000)
+                self._after_tab_removed()
+                continue
+            self._open_now(lt.path, lt.page, at=idx, make_current=current)
+        if not busy:
+            self._loading_timer.stop()
+
+    def _open_now(self, path, page=None, at=None, make_current=True):
         doc, pw = None, None
         while doc is None:
             try:
@@ -407,10 +508,12 @@ class MainWindow(QMainWindow):
                 pw, ok = QInputDialog.getText(self, "Password", f"{os.path.basename(path)} is protected.\nPassword:",
                                               QLineEdit.EchoMode.Password)
                 if not ok:
-                    return
+                    self._after_tab_removed()
+                    return None
             except Exception as e:
                 QMessageBox.warning(self, "Can't open", f"Couldn't open {os.path.basename(path)}:\n{e}")
-                return
+                self._after_tab_removed()
+                return None
         v = DocumentView(doc, self.theme)
         v.color, v.ink_color = self.color, self.ink_color
         v.set_tool(self.tool if doc.is_pdf else "select")
@@ -420,9 +523,13 @@ class MainWindow(QMainWindow):
         v.toolRequest.connect(self.set_tool)
         doc.dirtyChanged.connect(lambda d, v=v: self._dirty_changed(v, d))
         doc.historyChanged.connect(self._update_history)
-        k = self.tabs.addTab(v, os.path.basename(path))
+        if at is None:
+            k = self.tabs.addTab(v, os.path.basename(path))
+        else:
+            k = self.tabs.insertTab(at, v, os.path.basename(path))
         self.tabs.setTabToolTip(k, path)
-        self.tabs.setCurrentIndex(k)
+        if make_current:
+            self.tabs.setCurrentIndex(k)
         self.stack.setCurrentIndex(1)
         self.state.add_recent(path)
         info = dict(self.state.file_info(path))
@@ -430,7 +537,8 @@ class MainWindow(QMainWindow):
             info.update(page=page - 1, offset=0)
         v.restored = False
         QTimer.singleShot(30, lambda: self._restore(v, info))
-        self.setWindowTitle(f"{doc.title} — Margin")
+        if make_current:
+            self.setWindowTitle(f"{doc.title} — Margin")
         self.save_state()
         return v
 
@@ -456,6 +564,12 @@ class MainWindow(QMainWindow):
         if k < 0 or k >= self.tabs.count():
             return
         v = self.tabs.widget(k)
+        if isinstance(v, LoadingTab):
+            v.cancelled = True
+            self.tabs.removeTab(k)
+            v.deleteLater()
+            self._after_tab_removed()
+            return
         self._remember(v)
         if self.confirm_unsaved([v]) is False:
             return
@@ -464,6 +578,9 @@ class MainWindow(QMainWindow):
         self.tabs.removeTab(k)
         v.doc.close()
         v.deleteLater()
+        self._after_tab_removed()
+
+    def _after_tab_removed(self):
         if not self.tabs.count():
             self.stack.setCurrentIndex(0)
             self._build_welcome()
@@ -831,9 +948,8 @@ class MainWindow(QMainWindow):
         """Requests from another Margin process or the MCP server. Returns a JSON-able dict."""
         op = c.get("cmd")
         if op == "open":
-            v = None
             for p in c.get("paths") or []:
-                v = self.open_path(p, page=c.get("page"))
+                self.open_path(p, page=c.get("page"))
             if self.isMinimized():
                 self.showNormal()
             self.raise_()
@@ -866,7 +982,8 @@ class MainWindow(QMainWindow):
             return {"ok": True, "handled": False}
         if op == "goto":
             if v is None:
-                v = self.open_path(path)
+                self.open_path(path, page=int(c.get("page", 1)))
+                return {"ok": True}
             if v is not None:
                 self.tabs.setCurrentWidget(v)
                 QTimer.singleShot(40, lambda: v.goto_page(int(c.get("page", 1)) - 1))
@@ -978,7 +1095,8 @@ class MainWindow(QMainWindow):
         for v in self.views():
             self._remember(v)
         self.state["geometry"] = bytes(self.saveGeometry()).hex()
-        self.state["session"] = [v.doc.path for v in self.views()]
+        self.state["session"] = [w.doc.path if isinstance(w, DocumentView) else w.path
+                                 for w in (self.tabs.widget(i) for i in range(self.tabs.count()))]
         self.state["session_current"] = max(0, self.tabs.currentIndex())
         self.state.save()
 

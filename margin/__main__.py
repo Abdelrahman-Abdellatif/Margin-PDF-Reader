@@ -3,7 +3,7 @@ import json
 import os
 import sys
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtNetwork import QLocalServer
 from PyQt6.QtWidgets import QApplication
 
@@ -64,9 +64,12 @@ def main():
     server.newConnection.connect(on_conn)
 
     win.show()
-    win.restore_session()
-    for p in paths:
-        win.open_path(p, page=page)
+
+    def startup():  # after the window is on screen, so a slow disk never makes it look frozen
+        win.restore_session()
+        for p in paths:
+            win.open_path(p, page=page)
+    QTimer.singleShot(0, startup)
     code = app.exec()
     server.close()
     return code
